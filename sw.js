@@ -1,7 +1,9 @@
 /* KOREA FM 라디오 — Service Worker */
 // ★ index.html이 sw.js?v=타임스탬프 로 등록하므로
 //    이 파일 자체는 버전 관리 불필요 — 배포마다 자동으로 새 SW로 인식됨
-const CACHE = 'kr-radio-cache-v1';
+// ★ v2.8.88 — 캐시 버전을 v2로 올려 새 index.html이 즉시 갱신되게 하고,
+//    스트리밍 세그먼트(.aac·.m4s·.mp4·.m3u8·.ts 등)와 중계 서버 응답은 캐시에 잡히지 않게 함
+const CACHE = 'kr-radio-cache-v2';
 const SHELL = ['/'];
 
 self.addEventListener('install', e => {
@@ -29,11 +31,13 @@ self.addEventListener('fetch', e => {
   const passThrough = [
     'febc.net', 'bsod.kr', 'ebs.co.kr',
     'firebase', 'gstatic.com', 'googleapis.com',
-    'cdnjs.cloudflare.com'
+    'cdnjs.cloudflare.com',
+    'workers.dev' // ★ v2.8.88 — 기본 중계 서버(fm-relay) 응답은 캐시하지 않음
   ].some(h => u.hostname.includes(h)) ||
-  ['.m3u8', '.ts', '.aac', '.m4s', '.mp4'].some(x => u.pathname.endsWith(x));
+  u.pathname === '/api/stream' ||                                   // ★ v2.8.88 — 자체 중계 함수 응답 비캐시
+  /\.(m3u8|ts|aac|m4s|mp4|mp3|m4a|ogg|cmfv|cmfa|pls)$/i.test(u.pathname);
 
-  if (passThrough) {
+  if (passThrough || e.request.cache === 'no-store') { // ★ v2.8.88 — no-store 요청(중계·주소 조회)도 비캐시
     e.respondWith(fetch(e.request));
     return;
   }

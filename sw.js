@@ -31,7 +31,7 @@ self.addEventListener('fetch', e => {
     'firebase', 'gstatic.com', 'googleapis.com',
     'cdnjs.cloudflare.com'
   ].some(h => u.hostname.includes(h)) ||
-  ['.m3u8', '.ts'].some(x => u.pathname.endsWith(x));
+  ['.m3u8', '.ts', '.aac', '.m4s', '.mp4'].some(x => u.pathname.endsWith(x));
 
   if (passThrough) {
     e.respondWith(fetch(e.request));

@@ -1343,7 +1343,7 @@ input[type=range]::-webkit-slider-thumb {
 </div>
 
 <!-- 버전 뱃지 -->
-<div id="versionBadge" onclick="openChangelog()">v2.8.75</div>
+<div id="versionBadge" onclick="openChangelog()">v2.8.87</div>
 
 <!-- 변경 이력 시트 -->
 <div class="changelog-bg" id="changelogBg" onclick="closeChangelog(event)">
@@ -1424,8 +1424,16 @@ input[type=range]::-webkit-slider-thumb {
 /* ════════════════════════════════════════
    버전 정보
 ════════════════════════════════════════ */
-const APP_VERSION = 'v2.8.86';
+const APP_VERSION = 'v2.8.87';
 const CHANGELOG = [
+  { version: 'v2.8.87', date: '2026-12-18', changes: [
+    '[버그수정 치명] 와이파이↔데이터 전환·백그라운드에서 방송이 끊긴 채 자동 복구되지 않던 문제 — scheduleRetry()가 "audio.paused=false + src 있음"만으로 실제 재생 중이라 오판해 재시도를 예약하지 않고 빠져나가던 버그를 고침. 이제 최근 2초간 currentTime이 실제로 증가했는지(진행 추적)로 판단하고, 멈춘 상태면 hls.destroy() → pause() → src 초기화 후 정상적으로 재시도를 예약함',
+    '[버그수정] 화면 꺼짐(hidden) 중 offline 시 hls.stopLoad()만 하고 참조만 버리던 문제 — hls.destroy()로 확실히 정리. 숨김 상태 재연결 분기가 "audio가 살아있는 것처럼 보임"이라며 defer만 하고 끝내던 것을, 최근 2초 currentTime 진행 여부로 판정해 2.5초 뒤 재확인하고 멈춰 있으면 강제 재연결하도록 수정',
+    '[버그수정] 화면을 끌 때 clearRetryTimer()로 대기 중인 재시도를 영구 취소하던 문제 — 예약을 유지하고 startBgRetryWatch()가 이어받도록 수정. 화면 복귀 시 정상 재생 중(!audio.paused) 경로에서도 startWatchdog()를 반드시 재시작',
+    '[버그수정] "연결 중..." 상태에서 화면을 끄면 S.loading이 남아 복귀 후 재연결·togglePlay가 막히던 문제 — hidden 전환 시 callId++와 함께 S.loading도 해제',
+    '[개선] online / connection.change / 화면 복귀(visible) 시 S.playing 값과 무관하게 최근 2초간 currentTime이 멈춰 있으면 1.5초 뒤 playStation(S.current, true, true)로 새 네트워크 인터페이스에 강제 재바인딩(소켓 재생성)',
+    '[개선] _emptiedGraceTimer를 채널 전환·정지 시 확실히 해제(이전 채널의 2초 타이머가 새 채널에 재시도를 거는 것 방지), 통화 종료 소프트 재연결 성공 시 requestWakeLock() 호출, 버전 뱃지 하드코딩(v2.8.75)을 v2.8.87로 정리',
+  ]},
   { version: 'v2.8.86', date: '2026-11-28', changes: [
     '[버그수정] 재생 중인 사용자 채널을 삭제할 수 없던 문제 — "재생 중인 채널은 삭제할 수 없습니다" 안내만 뜨고 막혀 있었음. 특히 방송이 안 나와 "재연결 대기 중"으로 계속 재생 시도 상태인 채널(예: 직접 추가한 MBC)은 재생 중 판정이라 다른 방송을 먼저 눌러야만 지울 수 있었음. 이제 삭제 버튼을 누르면 재생을 멈추고 바로 삭제됨',
     '[개선] 삭제 시 재생 정리 범위 — 재시도 타이머·워치독·통화/백그라운드 감시·offline 유예 타이머·진행 중인 주소 조회(callId)·hls.js·WakeLock·미디어 알림을 모두 정리하고 마지막 채널 기록(radio_last)도 지움. 삭제 후 재연결이 되살아나거나 앱 재시작 시 삭제한 채널이 복원되지 않음. 재생 중이 아닌 채널의 삭제 동작은 기존과 동일',
@@ -2103,6 +2111,8 @@ const AppState = {
   _hiddenWasActive: false, // ★ 백그라운드 진입 시 활성 여부 저장 (포그라운드 복귀 재연결 보조)
   _retryDueAt:   null,   // ★ v2.8.59 — scheduleRetry가 예정한 다음 재시도 시각(ms) — 백그라운드 워치독 판단 기준
   _bgInterruptedAt: 0,   // ★ v2.8.68에서 도입, v2.8.70에서 게이트 로직 제거 — 현재는 기록만 하고 판단엔 미사용(향후 재사용 대비 보류)
+  _progTime:     -1,     // ★ v2.8.87 — 마지막으로 관측한 audio.currentTime (진행 추적용)
+  _progChangedAt: 0,     // ★ v2.8.87 — currentTime이 마지막으로 증가한 시각(ms). 0이면 추적 이력 없음
 };
 
 const S = AppState;
@@ -2463,6 +2473,40 @@ function showError(msg) {
    onOK() 이후 audio.currentTime이 멈추면
    UI 강제 동기화 + 재연결
 ════════════════════════════════════════ */
+/* ════════════════════════════════════════
+   ★ v2.8.87 — 재생 진행 추적
+   audio.paused === false 여도 MSE/HLS가 멈추면(스톨) currentTime은 고정된다.
+   "실제 재생 중" 판단은 !audio.paused가 아니라 "최근 2초 내 currentTime 증가"로 한다.
+════════════════════════════════════════ */
+const PROGRESS_STALE_MS = 2000; // 이 시간 동안 currentTime 증가가 없으면 "멈춘 상태"로 판단
+
+// currentTime을 직전 관측값과 비교해 진행 시각을 갱신. 이번 관측에서 증가했으면 true
+function _probeAudioProgress() {
+  const cur = Number(audio.currentTime);
+  if (!isFinite(cur)) return false;
+  const prev = S._progTime;
+  S._progTime = cur;
+  if (prev !== -1 && prev !== null && prev !== undefined && cur > prev) {
+    S._progChangedAt = Date.now();
+    return true;
+  }
+  return false;
+}
+
+// 진행 추적 초기화 — 새 세션 시작 시 호출 (직전 세션의 "최근 진행" 기록이 남지 않도록)
+function _resetProgress() {
+  S._progTime = -1;
+  S._progChangedAt = 0;
+}
+
+// 최근 maxAgeMs(기본 2초) 내에 currentTime이 실제로 증가했는지.
+// 추적 이력이 없으면 false — "재생 중"으로 오판하지 않고 재생성을 허용한다.
+function _isAudioProgressFresh(maxAgeMs) {
+  _probeAudioProgress();
+  const win = (typeof maxAgeMs === 'number' && maxAgeMs > 0) ? maxAgeMs : PROGRESS_STALE_MS;
+  return !!S._progChangedAt && (Date.now() - S._progChangedAt) <= win;
+}
+
 function startWatchdog() {
   stopWatchdog();
   let lastTime  = audio.currentTime;
@@ -2497,6 +2541,7 @@ function startWatchdog() {
     } else {
       stallTick = 0;
       lastTime  = cur;
+      _probeAudioProgress(); // ★ v2.8.87 — 진행 추적 갱신
     }
   }, 2000);
 }
@@ -2688,6 +2733,7 @@ const RLog = (() => {
       lastTime = curTime;
       if (progressing) {
         pausedStreak = 0;
+        _probeAudioProgress(); // ★ v2.8.87 — 진행 추적 갱신
         write('BG_PLAY', `백그라운드 실제 재생 확인 [${bgTick}]`, `currentTime=${curTime.toFixed(2)}`);
       } else {
         // ★ Android Chrome은 백그라운드 진입 시 OS가 audio.pause()를 발화하지만
@@ -2964,21 +3010,33 @@ function scheduleRetry() {
   if (S.current) S.wasPlaying = true; // ★ 항상 보존 — 포그라운드/백그라운드 모두
   updateNowPlaying(); updateActiveCard();
 
-  // ★ 오디오가 실제로 재생 중이면 HLS 에러에도 audio 자체는 살아있을 수 있음 — 건드리지 않음
-  if (!audio.paused && audio.src && audio.src !== location.href) {
-    RLog.info('재시도 건너뜀 — 오디오 실제 재생 중, src 유지');
+  // ★ v2.8.87 H1 — "재생 중" 오판 방지
+  // 기존: !audio.paused && audio.src 이면 실제 재생 중으로 보고 재시도 타이머조차 예약하지 않고 빠져나감.
+  // 그러나 MSE/HLS 스톨은 대개 paused=false + currentTime 정지 상태라 워치독/BG 감시가 부르고도
+  // 조용히 죽어 무음 잠김.
+  // 이제 최근 2초 내 currentTime이 실제로 증가했는지(진행 추적) 확인하고,
+  // 추적 이력이 없거나 증가가 없으면 멈춘 상태로 보고 세션을 정리한 뒤 정상 재시도를 예약한다.
+  const audioActive = !audio.paused && !!audio.src && audio.src !== location.href;
+  if (audioActive && _isAudioProgressFresh(PROGRESS_STALE_MS)) {
+    RLog.info('재시도 건너뜀 — 오디오 실제 재생 중(currentTime 진행 확인), src 유지');
+    // ★ 실제 재생 중으로 판정했으면 상태를 복원해 UI·워치독이 계속 감시하도록 한다
+    S.playing = true; S.loading = false;
+    updateNowPlaying(); updateActiveCard();
+    if (document.visibilityState !== 'hidden') startWatchdog();
+    else RLog.startBgWatch();
     return;
   }
-
-  // ★ HLS/src 정리 — hidden 상태에서는 destroy/src 초기화 금지
-  // Android Chrome은 hidden 중 destroy하면 오디오 세션이 완전 종료됨
-  if (document.visibilityState !== 'hidden') {
-    if (S.hls) { S.hls.destroy(); S.hls = null; }
-    if (audio.src && audio.src !== location.href) audio.src = '';
-  } else {
-    // hidden 중에는 callId만 증가시켜 비동기 콜백 무효화
-    if (S.hls) { try { S.hls.stopLoad(); } catch(e) {} }
+  if (audioActive) {
+    const staleSec = S._progChangedAt ? Math.round((Date.now() - S._progChangedAt) / 1000) : -1;
+    RLog.warn('audio.paused=false지만 currentTime 정지(진행 없음) — 세션 정리 후 재시도 예약', `cur=${Number(audio.currentTime).toFixed(2)} | 마지막 진행=${staleSec >= 0 ? staleSec + '초 전' : '기록 없음'}`);
   }
+
+  // ★ v2.8.87 — 멈춘 세션 정리: hls.destroy() → pause() → src='' (hidden 포함)
+  // hidden에서도 확실히 정리해야 hidden 재연결 콜백의 isDead 판정을 통과해 백그라운드에서도 복구가 이어진다.
+  if (S.hls) { try { S.hls.destroy(); } catch(e) {} S.hls = null; }
+  try { if (!audio.paused) audio.pause(); } catch(e) {}
+  try { if (audio.src && audio.src !== location.href) audio.src = ''; } catch(e) {}
+  _resetProgress();
 
   // ★ 신규 v2.8.59 — 백그라운드에서는 setTimeout 지연(스로틀링) 대비 워치독 병행 가동
   if (document.visibilityState === 'hidden') startBgRetryWatch();
@@ -3063,6 +3121,7 @@ function playStation(s, forceRefresh = false, isRetry = false) {
 
   showError(null); clearRetryTimer(); stopWatchdog();
   stopBgRetryWatch(); // ★ v2.8.59 — 새 시도가 시작됐으니 대기 중이던 워치독은 정지 (실패 시 scheduleRetry가 재가동)
+  _clearEmptiedGraceTimer(); // ★ v2.8.87 M3 — 이전 채널에서 걸린 emptied 유예 타이머가 새 채널에 재시도를 걸지 않도록 확실히 해제
   // ★ 수동 채널 선택 시에만 retryCount 리셋 — scheduleRetry 재시도 경로에서는 유지 (지수 백오프 작동)
   if (!isRetry) { S.retryCount = 0; S._manifestPreRetried = false; }
   S.loading = true; S.playing = false; S.current = s;
@@ -3077,6 +3136,7 @@ function playStation(s, forceRefresh = false, isRetry = false) {
   //    이렇게 하지 않으면 이후 HLS.js가 src를 세팅하기 전에 error 이벤트가 발생할 수 있음
   audio.removeAttribute('src');
   audio.load();
+  _resetProgress(); // ★ v2.8.87 — 새 세션 시작, 직전 세션의 진행 기록 제거
 
   // Firebase 동기화
   if (typeof syncMode !== 'undefined' && syncMode && typeof fbDb !== 'undefined' && fbDb) {
@@ -3097,6 +3157,9 @@ function playStation(s, forceRefresh = false, isRetry = false) {
       if (_lastMode[s.id]) _pathPref[s.id] = _lastMode[s.id]; // ★ v2.8.77 — 재생에 성공한 주소 경로를 기억
       _mfail[s.id] = 0; // ★ v2.8.79 — 재생 성공 시 매니페스트 연속 실패 횟수 초기화
       S.justStarted = Date.now(); // ★ 재생 직후 pause 오발동 방지 — 1500ms 동안 pause 핸들러 억제
+      // ★ v2.8.87 — 새 세션의 진행 추적 기준점을 현재 위치로 초기화 (직전 기록이 '최근 진행'으로 오인되지 않게)
+      S._progTime = isFinite(Number(audio.currentTime)) ? Number(audio.currentTime) : -1;
+      S._progChangedAt = 0;
       // ★ 재생 성공 시 이전 scheduleRetry 타이머 즉시 취소
       // 백그라운드 재시도 중 재생이 성공했는데 이전 타이머가 살아있어
       // 계속 playStation을 재호출하며 불필요한 재연결 루프를 유발하던 핵심 원인
@@ -3388,7 +3451,7 @@ function playStation(s, forceRefresh = false, isRetry = false) {
 function togglePlay() {
   if (!S.current || S.loading) return;
   if (S.playing) {
-    clearRetryTimer(); stopWatchdog();
+    clearRetryTimer(); stopWatchdog(); stopBgRetryWatch(); _clearEmptiedGraceTimer(); // ★ v2.8.87 M3 — 정지 시 유예 타이머 해제
     if (S.hls) S.hls.stopLoad();
     S.userPaused = true; S.wasPlaying = false; S.needReconnect = false;
     audio.pause(); S.playing = false;
@@ -3431,6 +3494,14 @@ audio.addEventListener('stalled', () => {
   scheduleRetry();
 });
 
+// ★ v2.8.87 — 재생 위치 변화를 진행 추적으로 기록 (scheduleRetry의 재생 중 판단 기준)
+audio.addEventListener('timeupdate', () => { _probeAudioProgress(); });
+
+// ★ v2.8.87 — _emptiedGraceTimer 정리 헬퍼 (채널 전환·정지 시 잔류 타이머 제거)
+function _clearEmptiedGraceTimer() {
+  if (_emptiedGraceTimer) { clearTimeout(_emptiedGraceTimer); _emptiedGraceTimer = null; }
+}
+
 // ★ 화면 꺼짐 후 오디오 강제 종료 감지
 // Android은 화면 꺼짐 + WakeLock 없으면 오디오 세션을 OS가 종료시킬 수 있음
 // pause 이벤트는 기존 핸들러가 처리하지만, emptied(src 강제 초기화)는 별도 대응 필요
@@ -3449,9 +3520,11 @@ audio.addEventListener('emptied', () => {
   // → 2초 유예 후에도 여전히 죽어있으면 그때 재연결
   if (_emptiedGraceTimer) return; // 이미 유예 대기 중
   RLog.kill('audio emptied (src 초기화 감지) — 2초 유예 후 재확인');
+  const emptiedStationId = S.current ? S.current.id : null; // ★ v2.8.87 M3 — 타이머 발화 시 채널이 바뀌었으면 무시
   _emptiedGraceTimer = setTimeout(() => {
     _emptiedGraceTimer = null;
     if (!S.current) return;
+    if (S.current.id !== emptiedStationId) return; // 채널이 바뀜 — 이전 채널 타이머 폐기
     const stillDead = audio.paused && (!audio.src || audio.src === location.href || audio.readyState === 0);
     if (stillDead) {
       RLog.kill('audio emptied — 2초 후에도 세션 종료 상태, 재연결');
@@ -3479,6 +3552,8 @@ let _netReconnectTimer = null;
 // offline-fallback이 또 _scheduleNetReconnect를 호출하는 중복 실행 방지
 let _offlineFallbackTimer = null;
 
+let _netAliveRecheck = 0; // ★ v2.8.87 H2 — 백그라운드 재생 진행 확인 후 2.5초 재확인 횟수 (최대 4회)
+
 function _scheduleNetReconnect(reason) {
   // 이미 예약됐으면 타이머 재설정 (디바운스)
   if (_netReconnectTimer) { clearTimeout(_netReconnectTimer); _netReconnectTimer = null; }
@@ -3487,32 +3562,91 @@ function _scheduleNetReconnect(reason) {
   // S.playing|S.loading이 이미 false여도(offline 핸들러가 먼저 처리) S.wasPlaying은 건드리지 않음
   // || S.wasPlaying 조건으로 기존 true 값이 이 함수로 인해 덮어써지는 것 방지
   if (S.playing || S.loading || S.wasPlaying) S.wasPlaying = true;
+  _netAliveRecheck = 0;
 
-  _netReconnectTimer = setTimeout(() => {
+  const attempt = () => {
     _netReconnectTimer = null;
     if (!S.current || !S.wasPlaying) return;
     if (S.playing || S.loading) return;
+
+    // ★ v2.8.87 — "살아있음" 판단은 paused=false가 아니라 최근 2초 내 currentTime 진행 여부
+    const trulyPlaying = !audio.paused && !!audio.src && audio.src !== location.href
+      && _isAudioProgressFresh(PROGRESS_STALE_MS);
+
     if (document.visibilityState === 'hidden') {
-      // ★ 실제 재생 흔적(audio.paused=false + src 있음)이 남아있으면 살아있는 세션을
-      // destroy하는 위험을 피하기 위해 defer. 이미 끊긴 상태(paused=true 또는 src 없음)면
-      // 파괴할 게 없으므로 안전하게 재연결 진행 — 포그라운드 복귀까지 무한정 끊긴 채 두지 않음
-      const audioAlive = !audio.paused && !!audio.src && audio.src !== location.href;
-      if (audioAlive) {
-        RLog.net(`네트워크 전환 감지 — 백그라운드+재생 흔적 있음, defer (${reason})`);
+      // ★ v2.8.87 H2 — 예전엔 audioAlive면 "defer"만 찍고 끝내 아무도 재연결하지 않았음.
+      //   실제로 진행 중일 때만 2.5초 뒤 다시 확인하고(최대 4회), 진행이 멈춰 있으면 아래에서 강제 재연결.
+      if (trulyPlaying) {
+        if (_netAliveRecheck < 4) {
+          _netAliveRecheck++;
+          RLog.net(`네트워크 전환 감지 — 백그라운드+실제 재생 진행 중, 2.5초 뒤 재확인 (${reason}) [${_netAliveRecheck}/4]`);
+          _netReconnectTimer = setTimeout(attempt, 2500);
+          return;
+        }
+        RLog.net(`네트워크 전환 감지 — 백그라운드 재생 계속 진행 중, 재연결 보류 (${reason})`);
+        _netAliveRecheck = 0;
         return;
       }
-      RLog.net(`네트워크 전환 후 백그라운드 재연결 실행 — 세션 종료 상태 (${reason})`);
+      RLog.net(`네트워크 전환 후 백그라운드 재연결 실행 — 세션 정지/종료 상태 (${reason})`);
     } else {
+      if (trulyPlaying) {
+        RLog.net(`네트워크 전환 후 재생 유지 확인 — 재연결 생략 (${reason})`);
+        return;
+      }
       RLog.net(`네트워크 전환 후 재연결 실행 (${reason})`);
     }
+    _netAliveRecheck = 0;
     S.needReconnect = false;
     stopWatchdog();
+    stopBgRetryWatch();
     clearRetryTimer();
     if (S.hls) { try { S.hls.destroy(); } catch(e) {} S.hls = null; }
     try { audio.pause(); audio.src = ''; } catch(e) {}
+    _resetProgress();
     S._bgInterruptedAt = 0;
     playStation(S.current, true, true);
-  }, 2000); // ★ 2000ms — IP 재할당 대기
+  };
+
+  _netReconnectTimer = setTimeout(attempt, 2000); // ★ 2000ms — IP 재할당 대기
+}
+
+// ★ v2.8.87 M1·M3·M6 — 네트워크 인터페이스 전환 직후 강제 재바인딩(소켓 재생성)
+// online / connection.change / 화면 복귀(visible)에서 S.wasPlaying || S.playing 이면 예약해 두고,
+// 1.5초 뒤에도 최근 2초간 currentTime 진행이 없으면(멈췄으면) S.playing 값과 무관하게
+// playStation(S.current, true, true)로 HLS/소켓을 새 인터페이스에 강제로 다시 붙인다.
+// 진행 중이면 건드리지 않아 불필요한 끊김을 만들지 않는다.
+let _rebindTimer = null;
+function _scheduleForceRebind(reason, delayMs) {
+  if (!S.current || S.sleepStopped) return;
+  if (!S.wasPlaying && !S.playing) return;
+  if (S.loading) return; // 이미 주소 조회·연결 중
+  if (_rebindTimer) { clearTimeout(_rebindTimer); _rebindTimer = null; }
+  const waitMs = (typeof delayMs === 'number' && delayMs > 0) ? delayMs : 1500;
+  _rebindTimer = setTimeout(() => {
+    _rebindTimer = null;
+    if (!S.current || S.sleepStopped) return;
+    if (!S.wasPlaying && !S.playing) return;
+    if (S.loading) return; // 이미 주소 조회·연결 중
+    const progressing = !audio.paused && !!audio.src && audio.src !== location.href
+      && _isAudioProgressFresh(PROGRESS_STALE_MS);
+    if (progressing) {
+      RLog.net(`네트워크 전환 후 재생 지속 확인 — 강제 재연결 생략 (${reason})`);
+      return;
+    }
+    RLog.warn('네트워크 전환 — currentTime 정지 확인, 새 인터페이스로 강제 재연결', `reason=${reason} | playing=${S.playing} wasPlaying=${S.wasPlaying} paused=${audio.paused} cur=${Number(audio.currentTime).toFixed(2)}`);
+    S.wasPlaying = true;
+    S.playing = false;
+    S.needReconnect = false;
+    S._bgInterruptedAt = 0;
+    clearRetryTimer();
+    stopWatchdog();
+    stopBgRetryWatch();
+    if (S.hls) { try { S.hls.destroy(); } catch(e) {} S.hls = null; }
+    try { if (!audio.paused) audio.pause(); } catch(e) {}
+    try { if (audio.src && audio.src !== location.href) audio.src = ''; } catch(e) {}
+    _resetProgress();
+    playStation(S.current, true, true); // 새 HLS 인스턴스 = 새 TCP 소켓(새 인터페이스)으로 재바인딩
+  }, waitMs);
 }
 
 (function initNetworkSwitchDetect() {
@@ -3543,13 +3677,17 @@ function _scheduleNetReconnect(reason) {
     if (!S.current) return;
     if (!S.wasPlaying && !S.playing) return;
 
+    // ★ v2.8.87 M1 — S.playing=true여도 최근 2초 currentTime 진행이 없으면 1.5초 뒤 강제 재바인딩 예약
+    _scheduleForceRebind('connection.change', 1500);
+
     // ★ HLS 활성 시 즉시 재연결 대신 1초 후 재확인 (전환 직후 일시 paused 오판 방지)
     if (S.hls) {
       setTimeout(() => {
         if (!S.current || (!S.wasPlaying && !S.playing)) return;
         if (S.playing) return; // 이미 재생 복구됨
         if (S.loading) return; // ★ 이미 재연결 로딩 중 — 중복 재연결 차단
-        const audioStillOK = !audio.paused && !!audio.src && audio.src !== location.href;
+        const audioStillOK = !audio.paused && !!audio.src && audio.src !== location.href
+          && _isAudioProgressFresh(PROGRESS_STALE_MS); // ★ v2.8.87 — paused=false만으로 "재생 유지"로 오판하지 않음
         if (audioStillOK) {
           RLog.net(`네트워크 타입 전환 — 1초 후 재생 유지 확인, 재연결 스킵 (${newKey})`);
           return;
@@ -3798,6 +3936,7 @@ let _startCallWatch = () => {};
           // 다시 켜주지 않으면 그 다음 끊김(2차 통화·스트림 재실패 등)은 아무도 감시하지 못해
           // 사용자가 앱을 열 때까지 무음이 지속됨 — 통화 후 "몇 초 뒤 다시 끊김" 재현의 원인
           if (document.visibilityState === 'hidden') RLog.startBgWatch();
+          requestWakeLock(); // ★ v2.8.87 M6 — 통화 종료 소프트 재연결 성공 시에도 WakeLock 재획득
         }).catch(() => {
           // ★ play() 실패 → 전체 재연결로 폴백
           S.userPaused = false; // ★ 누락 시 userPaused 영구 잠금 방지
@@ -3898,17 +4037,30 @@ let _startCallWatch = () => {};
       // watchdog / retry / 폴링 중단
       stopWatchdog();
       stopCallWatch();
-      clearRetryTimer();
+      // ★ v2.8.87 H3 — 화면 꺼짐(hidden)에서 clearRetryTimer()로 예약된 재시도를 영구 취소하지 않는다.
+      //   대기 중인 재시도는 유지한 채 startBgRetryWatch()가 이어받아(타이머 스로틀링 대비) 감시한다.
+      //   재생 중이었다면 이후 BG 감시가 정지(BG_FAIL)를 감지해 scheduleRetry → 재시도 워치독으로 이어진다.
+      if (S.retryTimer || S._retryDueAt) {
+        startBgRetryWatch();
+        RLog.info('화면 꺼짐 — 대기 중인 재시도를 백그라운드 재시도 워치독이 이어받음', `retry=${S.retryCount}`);
+      } else if (S.wasPlaying && !S.playing && !S.loading) {
+        startBgRetryWatch();
+      }
       if (typeof S._stopVoiceTimer === 'function') S._stopVoiceTimer();
 
-      // ★ 핵심 정책: hidden 상태에서는 절대
+      // ★ 핵심 정책: 정상 재생 중 hidden 전환에서는
       //   audio.pause() / hls.destroy() / src='' 하지 않는다.
       // Android Chrome은 hidden 진입 시 OS가 직접 pause를 발화하며
       // 앱이 추가로 건드리면 재생 세션이 완전히 종료된다.
+      // (단, v2.8.87부터 이미 끊긴 세션은 hidden에서도 정리한다 — scheduleRetry/_handleOffline)
       // callId만 증가시켜 진행 중인 비동기 콜백을 무효화
+      // ★ v2.8.87 H5 — callId++로 주소 조회를 취소할 때 S.loading도 함께 해제.
+      //   해제하지 않으면 복귀 후 "연결 중..."에 걸려 재연결·togglePlay가 막힌다.
       if (S.loading && !S.playing) {
         S.callId++;
         S.wasPlaying = true;
+        S.loading = false;
+        RLog.info('연결 중 화면 꺼짐 — 진행 중인 주소 조회 취소 및 loading 해제');
       }
 
       return;
@@ -3918,8 +4070,15 @@ let _startCallWatch = () => {};
     // 포그라운드 복귀
     // ─────────────────────────────
     RLog.stopBgWatch();
+    stopBgRetryWatch(); // ★ v2.8.87 — 포그라운드에서는 백그라운드 재시도 워치독 정지
     RLog.infoS('앱 포그라운드 복귀');
     if (S.playing || S.loading) requestWakeLock(); // WakeLock 복원
+
+    // ★ v2.8.87 H4 — 정상 재생 중(!audio.paused)으로 복귀한 경우에도 워치독을 반드시 재시작
+    //   (hidden 진입 시 stopWatchdog()로 꺼지고 이 경로에서 다시 켜지 않아 복귀 후 정지를 못 잡았음)
+    if (S.current && S.playing && !audio.paused && !S.loading && audio.src && audio.src !== location.href) {
+      startWatchdog();
+    }
 
     // ★ freeze 후 복귀 시 S.playing=true지만 audio.paused=true 케이스 감지
     // OS freeze 직전 OS pause 이벤트 → audio.paused=true인 채로 JS 정지
@@ -3966,6 +4125,9 @@ let _startCallWatch = () => {};
       updateNowPlaying(); updateActiveCard(); updateMediaSession();
       startWatchdog();
     }
+    // ★ v2.8.87 M1 — 화면 복귀 시에도 최근 2초간 currentTime 진행이 없으면 1.5초 뒤 강제 재바인딩
+    //   (S.wasPlaying || S.playing 대상. wasPlaying 복구 경로가 이미 재연결을 시작했으면 loading 가드로 건너뜀)
+    _scheduleForceRebind('visibilitychange(visible)', 1500);
     S._hiddenWasActive = false;
   });
 
@@ -3974,6 +4136,8 @@ let _startCallWatch = () => {};
     if (!S.wasPlaying && !S.playing) return;
     S.userPaused = false; // 잔류 해제
     RLog.net('네트워크 온라인 복귀 감지');
+    // ★ v2.8.87 M1 — online 직후 1.5초 뒤에도 currentTime 진행이 없으면 S.playing 값과 무관하게 강제 재바인딩
+    _scheduleForceRebind('online', 1500);
     _scheduleNetReconnect('online');
   });
 })();
@@ -4059,16 +4223,13 @@ function _handleOffline() {
   }
   if (S.hls) {
     try {
-      if (document.visibilityState !== 'hidden') {
-        // ★ 포그라운드: destroy()까지 — stopLoad()만으론 내부 리스너·세그먼트 요청이 계속 살아있음
-        S.hls.destroy();
-      } else {
-        // ★ 백그라운드: destroy 금지 정책 — stopLoad()만 호출
-        S.hls.stopLoad();
-      }
+      // ★ v2.8.87 H2 — hidden(화면 꺼짐)에서도 stopLoad만 하고 참조만 버리지 말고 반드시 destroy로 정리
+      //   (기존: S.hls=null만 해서 HLS 인스턴스·워커·XHR 리스너가 누수되고 이후 playStation도 정리를 못 했음)
+      S.hls.destroy();
     } catch(e) {}
     S.hls = null;
   }
+  _resetProgress(); // ★ v2.8.87 — 끊긴 세션의 진행 기록 제거
   updateNowPlaying(); updateActiveCard();
   if (document.visibilityState !== 'hidden') {
     showError('네트워크가 끊겼습니다. 연결을 확인 중...');
@@ -4527,6 +4688,8 @@ const SleepTimer = (() => {
       if (typeof clearRetryTimer === 'function') clearRetryTimer();
       if (typeof stopWatchdog    === 'function') stopWatchdog();
       if (typeof stopCallWatch   === 'function') stopCallWatch();
+      if (typeof stopBgRetryWatch === 'function') stopBgRetryWatch();
+      if (typeof _clearEmptiedGraceTimer === 'function') _clearEmptiedGraceTimer(); // ★ v2.8.87 M3
 
       RLog.stop('취침 타이머 정지');
       S.wasPlaying       = false;
@@ -5851,6 +6014,8 @@ function stopCurrentForDelete() {
   try { stopWatchdog(); } catch(e) {}
   try { stopCallWatch(); } catch(e) {}
   try { RLog.stopBgWatch(); } catch(e) {}
+  try { stopBgRetryWatch(); } catch(e) {}
+  try { _clearEmptiedGraceTimer(); } catch(e) {}
   if (_offlineGraceTimer) { clearTimeout(_offlineGraceTimer); _offlineGraceTimer = null; }
   reconnectingCall = false;
   S.playing = false; S.loading = false;

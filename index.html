@@ -1343,7 +1343,7 @@ input[type=range]::-webkit-slider-thumb {
 </div>
 
 <!-- 버전 뱃지 -->
-<div id="versionBadge" onclick="openChangelog()">v2.8.88</div>
+<div id="versionBadge" onclick="openChangelog()">v2.8.89</div>
 
 <!-- 변경 이력 시트 -->
 <div class="changelog-bg" id="changelogBg" onclick="closeChangelog(event)">
@@ -1424,8 +1424,17 @@ input[type=range]::-webkit-slider-thumb {
 /* ════════════════════════════════════════
    버전 정보
 ════════════════════════════════════════ */
-const APP_VERSION = 'v2.8.88';
+const APP_VERSION = 'v2.8.89';
 const CHANGELOG = [
+  { version: 'v2.8.89', date: '2026-12-19', changes: [
+    '[버그수정] 화면 꺼짐 상태에서 HLS의 일시적 네트워크 오류(fragLoadTimeOut 등) 한 번만 나도 0.5초 뒤 세션을 통째로 버리고 5초 대기 → 전체 재연결로 빠지던 문제 — 이제 화면이 켜져 있을 때와 똑같이 hls.startLoad()로 이어서 복구한다(연속 3회 초과 시에만 재연결). 12/19 10:37:58 로그에서 전환 순간의 짧은 오류가 38초 무음으로 번진 첫 고리',
+    '[버그수정] 재연결 시도가 "연결 중..." 상태로 멈춰 있으면 앱 안에 이를 회수할 시간 제한이 없던 문제 — hidden 10초 / 포그라운드 25초를 넘기면 그 시도를 취소하고 재연결을 예약한다. 12/19 10:38:04~10:38:33 로그(29.7초 무응답) 대응',
+    '[버그수정] 연결 중(loading) 정체 중에 네트워크 전환 이벤트(online/connection.change)가 와도 "이미 로딩 중"이라며 무시하던 문제 — 3초 이상 정체한 로딩이면 취소하고 새 인터페이스로 바로 다시 연결한다. connection.change 1초 검사의 죽은 조건(S.playing)도 실제 진행 여부 판정으로 수정',
+    '[개선] change 이벤트가 몰아칠 때 1초 검사 타이머가 쌓이지 않도록 마지막 하나만 유지(디바운스), 연결 시도 시작 시각(_loadStartedAt)을 AppState에 기록',
+    '[개선] 앱을 다시 켜도 마지막에 성공한 스트림 경로(_pathPref)를 localStorage(radio_path_pref)에 보관해 사용 — 시작 직후마다 반복되던 "주소 확보 실패(api) → direct"(로그 06:15·06:16·21:42)를 줄임. 중계 주소 변경·수동 주소 만료 시 함께 초기화',
+    '[개선] 화면 꺼짐(hidden) 상태에서 requestWakeLock()을 호출해 매번 "The requesting page is not visible" WARN을 남기던 것 — hidden에서는 요청을 건너뛰고 keepalive로 유지, 화면 복귀 시 재요청',
+    '[버그수정] 극동방송 주소 조회(streamApi fetch)에만 타임아웃이 없던 것 — 다른 경로(api/relay/bcast)와 같이 5초(API_TIMEOUT_MS)에 끊고 기존 고정 주소로 폴백하도록 추가',
+  ]},
   { version: 'v2.8.88', date: '2026-12-19', changes: [
     '[개선] 기본 중계 서버 내장 — Cloudflare Worker 중계(fm-relay) 주소를 앱 기본값으로 넣어, 노트북이나 새 기기에서 ＋ 방송 추가로 중계 주소를 따로 입력하지 않아도 MBC 표준FM·FM4U를 포함한 모든 채널이 바로 재생됨. 다른 중계 주소를 저장한 경우에는 그 값이 우선함',
     '[개선] 중계 주소를 바꾼 뒤 실패했던 옛 경로 기억(_pathPref)을 초기화 — 앱을 껐다 켜지 않아도 다음 재생부터 새 중계 주소를 먼저 사용하고, 방송3사 채널을 보고 있던 중이면 바로 다시 연결함',
@@ -2118,6 +2127,7 @@ const AppState = {
   _bgInterruptedAt: 0,   // ★ v2.8.68에서 도입, v2.8.70에서 게이트 로직 제거 — 현재는 기록만 하고 판단엔 미사용(향후 재사용 대비 보류)
   _progTime:     -1,     // ★ v2.8.87 — 마지막으로 관측한 audio.currentTime (진행 추적용)
   _progChangedAt: 0,     // ★ v2.8.87 — currentTime이 마지막으로 증가한 시각(ms). 0이면 추적 이력 없음
+  _loadStartedAt: 0,     // ★ v2.8.89 — 현재 재생 시도(loading)가 시작된 시각(ms) — 연결 정체 감시용
 };
 
 const S = AppState;
@@ -2218,6 +2228,27 @@ const _pathPref = {};       // { [방송 id]: 'api' | 'direct' | 'legacy' } — 
 const _lastMode = {};       // { [방송 id]: 직전에 실제로 쓴 경로 }
 const API_TIMEOUT_MS = 5000;
 
+/* ★ v2.8.89 — 경로 기억(_pathPref)을 localStorage에도 보관해 앱을 다시 켜도 유지.
+   앱을 새로 켜면 늘 'api'(radio.bsod.kr)부터 시도해, 전환 직후나 시작 직후에 "주소 확보 실패(api) → direct"가
+   0.1~0.5초씩 반복됐다(12/19 로그 06:15·06:16·21:42). 마지막에 성공한 경로를 기억해 두면 다음 시작부터 그 경로를 먼저 쓴다. */
+const PATH_PREF_KEY = 'radio_path_pref';
+try {
+  const _pp = JSON.parse(localStorage.getItem(PATH_PREF_KEY) || '{}');
+  if (_pp && typeof _pp === 'object') {
+    Object.keys(_pp).forEach(k => {
+      const m = _pp[k] && _pp[k].m;
+      if (typeof m === 'string' && m) _pathPref[k] = m;
+    });
+  }
+} catch (e) {}
+function _savePathPref() {
+  try {
+    const o = {};
+    Object.keys(_pathPref).forEach(k => { o[k] = { m: _pathPref[k], at: Date.now() }; });
+    localStorage.setItem(PATH_PREF_KEY, JSON.stringify(o));
+  } catch (e) {}
+}
+
 /* ★ v2.8.79 — 재생 엔진 폴백: hls.js(MSE) → 브라우저 내장 HLS
    radio.bsod.kr 공식 플레이어는 브라우저가 HLS를 지원하면(안드로이드 크롬 등) hls.js 대신 내장
    재생(<audio src=m3u8>)을 먼저 쓴다. 내장 재생은 방송사 서버의 CORS 헤더가 필요 없지만, hls.js는
@@ -2258,7 +2289,7 @@ function getOverride(s) {
   return (o && typeof o.url === 'string' && /^https?:\/\//i.test(o.url)) ? o.url : null;
 }
 function setOverride(s, url) { const o = loadOverrides(); o[s.id] = { url, at: Date.now() }; saveOverrides(o); }
-function clearOverride(s) { const o = loadOverrides(); if (o[s.id]) { delete o[s.id]; saveOverrides(o); } }
+function clearOverride(s) { const o = loadOverrides(); if (o[s.id]) { delete o[s.id]; saveOverrides(o); } if (s && _pathPref[s.id] === 'manual') { delete _pathPref[s.id]; _savePathPref(); } }
 function findBuiltinByUrl(url) {
   return (typeof url === 'string' && /^https?:\/\//i.test(url))
     ? (STATIONS.find(x => !x.custom && x.match && x.match.test(url)) || null) : null;
@@ -2284,6 +2315,7 @@ function rotateStreamPath(s) {
   const cur = _lastMode[s.id] || _pathPref[s.id] || modes[0];
   const next = modes[(modes.indexOf(cur) + 1) % modes.length];
   _pathPref[s.id] = next;
+  _savePathPref();
   RLog.warn('스트림 경로 전환', `${cur} → ${next} (다음 시도부터)`);
 }
 
@@ -2391,6 +2423,7 @@ async function resolveStreamUrl(s, forceRefresh = false) {
           const reason = (e && e.name === 'AbortError') ? `타임아웃 ${API_TIMEOUT_MS}ms` : (e && e.message) || String(e);
           const next = modes[(idx + 1) % modes.length];
           _pathPref[s.id] = next;
+          _savePathPref();
           RLog.warn(`주소 확보 실패(${mode}) — 다음 경로로 전환`, `${s.name} | ${reason} → ${next} | online=${navigator.onLine}`);
           continue;
         }
@@ -2416,13 +2449,21 @@ async function resolveStreamUrl(s, forceRefresh = false) {
     return cached.url;
   }
   try {
-    const res  = await fetch(s.streamApi, { cache: 'no-store' });
+    // ★ v2.8.89 — 이 경로(극동방송 streamApi)만 타임아웃이 없어, 전환 직후 요청이 매달리면
+    //   주소 확보가 영원히 끝나지 않았음(다른 경로 api/relay/bcast는 fetchBody가 5초에 끊는다).
+    //   같은 API_TIMEOUT_MS로 끊고 기존 폴백(s.stream)으로 넘어간다.
+    const saCtrl = new AbortController();
+    const saTimer = setTimeout(() => saCtrl.abort(), API_TIMEOUT_MS);
+    let res, text;
+    try {
+      res = await fetch(s.streamApi, { cache: 'no-store', signal: saCtrl.signal });
+      text = await res.text();
+    } finally { clearTimeout(saTimer); }
 
     // ★ 정리 v2.8.55 — KBS/MBC/SBS 전용 분기(streamApiType) 제거
     // STATIONS 배열의 어떤 항목도 streamApiType을 설정하지 않아 도달 불가능한 죽은 코드였음
     // (해당 방송사들은 현재 bsod.kr 프록시(P)를 직접 사용 중 — 상단 STATIONS 참고)
     // 극동방송 — 텍스트에서 m3u8 URL 정규식 추출
-    const text = await res.text();
     const m    = text.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
     if (m) {
       _streamCache[s.id] = { url: m[0], ts: Date.now() };
@@ -3011,6 +3052,7 @@ function stopBgRetryWatch() {
 
 function scheduleRetry() {
   if (S.retryTimer) { clearTimeout(S.retryTimer); S.retryTimer = null; }
+  _stopLoadWatch(); S._loadStartedAt = 0; // ★ v2.8.89 — 재시도 예약에 들어갔으니 연결 정체 감시 종료
 
   // playStation 실패 시 reconnectingCall 락 해제 — 이후 재연결 경로 차단 방지
   if (reconnectingCall) reconnectingCall = false;
@@ -3117,6 +3159,39 @@ function retryPlay() {
 /* ════════════════════════════════════════
    재생 엔진
 ════════════════════════════════════════ */
+/* ★ v2.8.89 — 연결 시도(loading) 정체 감시
+   12/19 10:38:04 로그: 화면 꺼짐 상태에서 백그라운드 재연결이 시작된 뒤(loading=true, hls=활성) 29.7초 동안
+   아무 로그·오류·타임아웃 없이 멈춰 있다가, 화면을 켜고 네트워크가 바뀌자 0.37초 만에 재생됐다.
+   원인: loading 상태일 때는 startBgRetryWatch·워치독이 모두 꺼지고, 앱 자체가 이 시도를 회수할
+   시간 제한을 갖고 있지 않았다(브라우저/hls.js 내부 타임아웃이 안 오면 영구 정체).
+   → 시도 시작 시각을 기록하고, hidden 10초 / visible 25초를 넘기면 그 시도를 버리고 scheduleRetry로 넘긴다. */
+const HIDDEN_LOAD_TIMEOUT_MS  = 10000;
+const VISIBLE_LOAD_TIMEOUT_MS = 25000;
+let _loadWatchTimer = null;
+function _stopLoadWatch() { if (_loadWatchTimer) { clearInterval(_loadWatchTimer); _loadWatchTimer = null; } }
+function _startLoadWatch() {
+  _stopLoadWatch();
+  if (!S.loading || !S.current) return;
+  _loadWatchTimer = setInterval(() => {
+    if (!S.current || !S.loading) { _stopLoadWatch(); return; }
+    const hidden = document.visibilityState === 'hidden';
+    const limit = hidden ? HIDDEN_LOAD_TIMEOUT_MS : VISIBLE_LOAD_TIMEOUT_MS;
+    const elapsed = Date.now() - (S._loadStartedAt || 0);
+    if (elapsed < limit) return;
+    RLog.warn('연결 시도 시간 초과 — 응답 없음, 재연결 예약', `${Math.round(elapsed / 1000)}초 경과 | hidden=${hidden}`);
+    _stopLoadWatch();
+    S.playing = false; S.loading = false;
+    if (S.current) S.wasPlaying = true;
+    S.callId++; // 매달린 이전 시도의 응답이 늦게 와도 콜백이 무시되도록
+    if (S.hls) { try { S.hls.destroy(); } catch (e) {} S.hls = null; }
+    try { if (!audio.paused) audio.pause(); } catch (e) {}
+    try { if (audio.src && audio.src !== location.href) audio.src = ''; } catch (e) {}
+    _resetProgress();
+    S._loadStartedAt = 0;
+    scheduleRetry();
+  }, 1000);
+}
+
 function playStation(s, forceRefresh = false, isRetry = false) {
   const thisCall = ++S.callId;
   S.needReconnect = false;
@@ -3135,6 +3210,7 @@ function playStation(s, forceRefresh = false, isRetry = false) {
   // ★ 수동 채널 선택 시에만 retryCount 리셋 — scheduleRetry 재시도 경로에서는 유지 (지수 백오프 작동)
   if (!isRetry) { S.retryCount = 0; S._manifestPreRetried = false; }
   S.loading = true; S.playing = false; S.current = s;
+  S._loadStartedAt = Date.now(); _startLoadWatch(); // ★ v2.8.89 — 이 시도가 응답 없이 멈추면 시간 초과로 회수
   localStorage.setItem('radio_last', s.id);
   updateNowPlaying(); updateActiveCard();
   RLog.play(`채널 선택: ${s.name}`, `${s.freq} / forceRefresh=${forceRefresh}`);
@@ -3159,12 +3235,13 @@ function playStation(s, forceRefresh = false, isRetry = false) {
 
     function onOK() {
       if (thisCall !== S.callId) return;
+      _stopLoadWatch(); S._loadStartedAt = 0;
       S.playing    = true; S.loading = false; S.retryCount = 0;
       S._manifestPreRetried = false; // ★ 재생 성공 시 리셋 — 다음 끊김에서 선시도 다시 사용 가능
       S.userPaused = false; // ★ pause 이벤트가 발생하지 않은 경우(이미 정지 상태에서 재생)에도 반드시 초기화
       S.wasPlaying = true;  // ★ 재생 성공 즉시 wasPlaying 보존 — 직후 화면 꺼짐/freeze 시 재연결 보장
       S._bgInterruptedAt = 0; // ★ v2.8.68 — 재연결 성공 시 중단 추적 초기화
-      if (_lastMode[s.id]) _pathPref[s.id] = _lastMode[s.id]; // ★ v2.8.77 — 재생에 성공한 주소 경로를 기억
+      if (_lastMode[s.id]) { _pathPref[s.id] = _lastMode[s.id]; _savePathPref(); } // ★ v2.8.77 — 재생에 성공한 주소 경로를 기억 (v2.8.89 저장소에도 보관)
       _mfail[s.id] = 0; // ★ v2.8.79 — 재생 성공 시 매니페스트 연속 실패 횟수 초기화
       S.justStarted = Date.now(); // ★ 재생 직후 pause 오발동 방지 — 1500ms 동안 pause 핸들러 억제
       // ★ v2.8.87 — 새 세션의 진행 추적 기준점을 현재 위치로 초기화 (직전 기록이 '최근 진행'으로 오인되지 않게)
@@ -3193,6 +3270,7 @@ function playStation(s, forceRefresh = false, isRetry = false) {
     }
     function onFail(retry) {
       if (thisCall !== S.callId) return;
+      _stopLoadWatch(); S._loadStartedAt = 0;
       // ★ 백그라운드에서 실패 시 wasPlaying 보존 — 포그라운드 복귀 시 재연결
       if (document.visibilityState === 'hidden' && S.current) S.wasPlaying = true;
       S.loading = false; S.playing = false;
@@ -3390,14 +3468,14 @@ function playStation(s, forceRefresh = false, isRetry = false) {
             if (!netErrTimer) {
               netErrTimer = setTimeout(() => {
                 netErrTimer = null;
-                // 백그라운드에서는 startLoad 대신 scheduleRetry로 전환 (manifestLoadError 루프 방지)
-                if (document.visibilityState === 'hidden') {
-                  if (S.hls === hls) S.hls = null;
-                  hls.destroy();
-                  onFail(true);
-                } else {
-                  hls.startLoad();
-                }
+                if (thisCall !== S.callId || S.hls !== hls) return; // 세션이 이미 바뀌었으면 무시
+                // ★ v2.8.89 — 백그라운드에서도 첫 비치명 오류에 곧바로 세션을 파괴하지 않고 foreground와
+                //   똑같이 hls.startLoad()로 이어서 복구한다. 기존에는 hidden이면 첫 오류(예: 전환 순간
+                //   fragLoadTimeOut 한 번)에서 500ms 뒤 hls.destroy()+onFail → 5초 대기 → 전체 재연결로
+                //   빠져, 12/19 10:37:58 로그처럼 짧은 끊김이 긴 무음(38초)으로 번졌다. 연속 3회를 넘기면
+                //   (위 netErrCount > 3) 예전처럼 destroy+onFail로 재연결한다.
+                if (document.visibilityState === 'hidden' && S.current) S.wasPlaying = true;
+                hls.startLoad();
               }, 500);
             }
           }
@@ -3448,10 +3526,12 @@ function playStation(s, forceRefresh = false, isRetry = false) {
       });
     } else {
       showError('이 브라우저는 HLS를 지원하지 않습니다.');
+      _stopLoadWatch(); S._loadStartedAt = 0;
       S.loading = false; updateNowPlaying(); updateActiveCard();
     }
   }).catch(() => {
     if (thisCall !== S.callId) return;
+    _stopLoadWatch(); S._loadStartedAt = 0;
     S.loading = false; S.playing = false;
     updateNowPlaying(); updateActiveCard(); updateMediaSession();
     showError('스트림 주소를 가져오지 못했습니다.');
@@ -3461,7 +3541,7 @@ function playStation(s, forceRefresh = false, isRetry = false) {
 function togglePlay() {
   if (!S.current || S.loading) return;
   if (S.playing) {
-    clearRetryTimer(); stopWatchdog(); stopBgRetryWatch(); _clearEmptiedGraceTimer(); // ★ v2.8.87 M3 — 정지 시 유예 타이머 해제
+    clearRetryTimer(); stopWatchdog(); stopBgRetryWatch(); _clearEmptiedGraceTimer(); _stopLoadWatch(); S._loadStartedAt = 0; // ★ v2.8.87 M3 / v2.8.89 — 정지 시 유예·정체 감시 타이머 해제
     if (S.hls) S.hls.stopLoad();
     S.userPaused = true; S.wasPlaying = false; S.needReconnect = false;
     audio.pause(); S.playing = false;
@@ -3577,7 +3657,9 @@ function _scheduleNetReconnect(reason) {
   const attempt = () => {
     _netReconnectTimer = null;
     if (!S.current || !S.wasPlaying) return;
-    if (S.playing || S.loading) return;
+    // ★ v2.8.89 — 재생 중이면 그대로 두고, loading 중이면 3초 이상 정체한 경우에만 재시작 허용
+    if (S.playing) return;
+    if (S.loading && (Date.now() - (S._loadStartedAt || 0)) < 3000) return;
 
     // ★ v2.8.87 — "살아있음" 판단은 paused=false가 아니라 최근 2초 내 currentTime 진행 여부
     const trulyPlaying = !audio.paused && !!audio.src && audio.src !== location.href
@@ -3610,6 +3692,7 @@ function _scheduleNetReconnect(reason) {
     stopWatchdog();
     stopBgRetryWatch();
     clearRetryTimer();
+    _stopLoadWatch();
     if (S.hls) { try { S.hls.destroy(); } catch(e) {} S.hls = null; }
     try { audio.pause(); audio.src = ''; } catch(e) {}
     _resetProgress();
@@ -3629,26 +3712,32 @@ let _rebindTimer = null;
 function _scheduleForceRebind(reason, delayMs) {
   if (!S.current || S.sleepStopped) return;
   if (!S.wasPlaying && !S.playing) return;
-  if (S.loading) return; // 이미 주소 조회·연결 중
+  // ★ v2.8.89 — 로딩 중이어도 3초 넘게 정체했으면 재바인딩 대상. 신선한 로딩만 건드리지 않는다
+  if (S.loading && (Date.now() - (S._loadStartedAt || 0)) < 3000) return; // 이미 주소 조회·연결 중
   if (_rebindTimer) { clearTimeout(_rebindTimer); _rebindTimer = null; }
   const waitMs = (typeof delayMs === 'number' && delayMs > 0) ? delayMs : 1500;
   _rebindTimer = setTimeout(() => {
     _rebindTimer = null;
     if (!S.current || S.sleepStopped) return;
     if (!S.wasPlaying && !S.playing) return;
-    if (S.loading) return; // 이미 주소 조회·연결 중
-    const progressing = !audio.paused && !!audio.src && audio.src !== location.href
+    if (S.loading && (Date.now() - (S._loadStartedAt || 0)) < 3000) return; // 이미 주소 조회·연결 중
+    const stalledLoad = S.loading && (Date.now() - (S._loadStartedAt || 0)) >= 3000;
+    const progressing = !S.loading && !audio.paused && !!audio.src && audio.src !== location.href
       && _isAudioProgressFresh(PROGRESS_STALE_MS);
     if (progressing) {
       RLog.net(`네트워크 전환 후 재생 지속 확인 — 강제 재연결 생략 (${reason})`);
       return;
     }
-    RLog.warn('네트워크 전환 — currentTime 정지 확인, 새 인터페이스로 강제 재연결', `reason=${reason} | playing=${S.playing} wasPlaying=${S.wasPlaying} paused=${audio.paused} cur=${Number(audio.currentTime).toFixed(2)}`);
+    RLog.warn(stalledLoad ? '네트워크 전환 — 멈춘 연결 시도 취소 후 새 인터페이스로 재연결'
+                          : '네트워크 전환 — currentTime 정지 확인, 새 인터페이스로 강제 재연결',
+      `reason=${reason} | playing=${S.playing} wasPlaying=${S.wasPlaying} paused=${audio.paused} cur=${Number(audio.currentTime).toFixed(2)}${stalledLoad ? ` | stalledLoad=${Math.round(Date.now() - S._loadStartedAt) / 1000}s` : ''}`);
     S.wasPlaying = true;
     S.playing = false;
+    S.loading = false;
     S.needReconnect = false;
     S._bgInterruptedAt = 0;
     clearRetryTimer();
+    _stopLoadWatch(); S._loadStartedAt = 0;
     stopWatchdog();
     stopBgRetryWatch();
     if (S.hls) { try { S.hls.destroy(); } catch(e) {} S.hls = null; }
@@ -3672,6 +3761,7 @@ function _scheduleForceRebind(reason, delayMs) {
   // LOG_MAX(1000개) 상한이라 이런 폭주 한 번에 정작 원인 파악에 필요한 앞뒤 기록이
   // 밀려날 수 있음 — 재연결 판단 로직은 그대로 두고 로그 기록만 짧게 스로틀링
   let _lastNetLogTs = 0;
+  let _netCheckTimer = null; // ★ v2.8.89 — change 이벤트 폭주 시 1초 검사 타이머가 쌓이지 않도록 마지막 하나만 유지
 
   conn.addEventListener('change', () => {
     const newKey = _getNetKey();
@@ -3692,11 +3782,14 @@ function _scheduleForceRebind(reason, delayMs) {
 
     // ★ HLS 활성 시 즉시 재연결 대신 1초 후 재확인 (전환 직후 일시 paused 오판 방지)
     if (S.hls) {
-      setTimeout(() => {
+      if (_netCheckTimer) { clearTimeout(_netCheckTimer); _netCheckTimer = null; }
+      _netCheckTimer = setTimeout(() => {
+        _netCheckTimer = null;
         if (!S.current || (!S.wasPlaying && !S.playing)) return;
-        if (S.playing) return; // 이미 재생 복구됨
-        if (S.loading) return; // ★ 이미 재연결 로딩 중 — 중복 재연결 차단
-        const audioStillOK = !audio.paused && !!audio.src && audio.src !== location.href
+        // ★ v2.8.89 — 기존 `if (S.playing) return;`은 S.playing=true인데 audio는 멈춘 경우(10:40:19 로그)
+        //   검사 자체를 건너뛰는 죽은 코드였다. 실제 진행 여부로 판단하고, 정체한 loading이면 재시작을 허용한다.
+        if (S.loading && (Date.now() - (S._loadStartedAt || 0)) < 3000) return; // ★ 이미 재연결 로딩 중 — 중복 재연결 차단
+        const audioStillOK = !S.loading && !audio.paused && !!audio.src && audio.src !== location.href
           && _isAudioProgressFresh(PROGRESS_STALE_MS); // ★ v2.8.87 — paused=false만으로 "재생 유지"로 오판하지 않음
         if (audioStillOK) {
           RLog.net(`네트워크 타입 전환 — 1초 후 재생 유지 확인, 재연결 스킵 (${newKey})`);
@@ -3708,8 +3801,8 @@ function _scheduleForceRebind(reason, delayMs) {
       return;
     }
 
-    // HLS 없음(이미 끊긴 상태) — scheduleRetry가 처리 중이 아닐 때만 재연결
-    if (!S.retryTimer && !S.loading) _scheduleNetReconnect('connection.change');
+    // HLS 없음(이미 끊긴 상태) — scheduleRetry가 처리 중이 아닐 때만 재연결 (★ v2.8.89 — 3초 이상 정체한 로딩은 허용)
+    if (!S.retryTimer && !(S.loading && (Date.now() - (S._loadStartedAt || 0)) < 3000)) _scheduleNetReconnect('connection.change');
   });
 })();
 
@@ -4070,6 +4163,7 @@ let _startCallWatch = () => {};
         S.callId++;
         S.wasPlaying = true;
         S.loading = false;
+        _stopLoadWatch(); S._loadStartedAt = 0;
         RLog.info('연결 중 화면 꺼짐 — 진행 중인 주소 조회 취소 및 loading 해제');
       }
 
@@ -4225,6 +4319,7 @@ function _handleOffline() {
   // ★ wasPlaying 즉시 보존
   if (S.playing || S.loading) { S.wasPlaying = true; S.playing = false; S.loading = false; }
   clearRetryTimer(); stopWatchdog();
+  _stopLoadWatch(); S._loadStartedAt = 0; // ★ v2.8.89 — 오프라인 처리로 진입했으니 연결 정체 감시 종료
   // ★ hls.stopLoad() 후 audio는 paused=false + src=blob 상태를 유지
   // scheduleRetry의 "오디오 실제 재생 중" 오판 방지를 위해 포그라운드에서 명시적 pause
   // (hidden 중에는 pause 금지 정책 유지)
@@ -4503,6 +4598,13 @@ function stopAudioKeepAlive() {
 let _wakeLockDenied = false; // 권한 거부 상태 추적
 
 async function requestWakeLock() {
+  // ★ v2.8.89 — 화면이 꺼진(hidden) 상태에서는 WakeLock API가 항상 실패한다
+  //   ("The requesting page is not visible" — 12/19 로그 10:40:21·10:41:22·08:28:45에 WARN으로 남음).
+  //   요청 자체를 건너뛰고, 화면 복귀 시 visibilitychange 핸들러가 다시 요청한다.
+  if (document.visibilityState !== 'visible') {
+    if (S.playing) startAudioKeepAlive(); // 꺼진 동안은 keepalive 오실레이터가 대신 유지
+    return;
+  }
   if (!('wakeLock' in navigator)) {
     // WakeLock 자체 미지원 → keepalive만 사용
     if (S.playing) startAudioKeepAlive();
@@ -4699,6 +4801,7 @@ const SleepTimer = (() => {
       if (typeof stopWatchdog    === 'function') stopWatchdog();
       if (typeof stopCallWatch   === 'function') stopCallWatch();
       if (typeof stopBgRetryWatch === 'function') stopBgRetryWatch();
+      if (typeof _stopLoadWatch === 'function') _stopLoadWatch();
       if (typeof _clearEmptiedGraceTimer === 'function') _clearEmptiedGraceTimer(); // ★ v2.8.87 M3
 
       RLog.stop('취침 타이머 정지');
@@ -5975,6 +6078,7 @@ function confirmAddStation() {
     // ★ v2.8.88 — 중계 주소를 바꾸면 실패했던 옛 경로 기억(_pathPref)을 지워, 앱을 껐다 켜지 않아도
     //   다음 재생부터 새 중계 주소(relay 경로)를 먼저 쓴다
     Object.keys(_pathPref).forEach(k => { delete _pathPref[k]; });
+    try { localStorage.removeItem(PATH_PREF_KEY); } catch (e) {}
     RLog.info('중계 주소 저장', relayUrl);
     closeAddStation();
     showToast('✅ 중계 서버 주소를 저장했습니다. 새 주소로 바로 연결합니다');
@@ -5987,6 +6091,7 @@ function confirmAddStation() {
   if (builtin) {
     setOverride(builtin, url);
     _pathPref[builtin.id] = 'manual';
+    _savePathPref();
     _mfail[builtin.id] = 0; _nativeFirst.delete(builtin.id);
     RLog.info('수동 주소 저장', builtin.name);
     closeAddStation();
@@ -6029,6 +6134,7 @@ function stopCurrentForDelete() {
   try { stopCallWatch(); } catch(e) {}
   try { RLog.stopBgWatch(); } catch(e) {}
   try { stopBgRetryWatch(); } catch(e) {}
+  try { _stopLoadWatch(); } catch(e) {}
   try { _clearEmptiedGraceTimer(); } catch(e) {}
   if (_offlineGraceTimer) { clearTimeout(_offlineGraceTimer); _offlineGraceTimer = null; }
   reconnectingCall = false;
